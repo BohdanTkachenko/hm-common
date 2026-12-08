@@ -84,6 +84,36 @@ let
   targetFile = ''"''${XDG_RUNTIME_DIR:-/tmp}/monitor-input.target"'';
   lockFile = ''"''${XDG_RUNTIME_DIR:-/tmp}/monitor-input.lock"'';
 
+  # DDC quiet window around sleep and display-link bring-up.
+  #
+  # DDC/CI rides the DisplayPort AUX channel, the same channel the GPU uses to
+  # train the link. Measured on nyancat (RX 7900 XTX → 45GX950A over UHBR):
+  # a DDC read issued while the GPU was training the link right after resume
+  # left the panel's AUX replies invalid for ~40ms, the driver's 32 AUX retries
+  # ran out mid-training, and amdgpu logged "enabling link 0 failed: 15". It
+  # does not retry, so the screen stayed black for 20–70s until the next
+  # modeset. With the watcher stopped the same wake trained first time.
+  #
+  # So nothing here touches DDC while the machine is going to sleep, nor for
+  # resumeQuietSeconds after it wakes or the connector reappears / wakes. The
+  # watcher writes the stamp: "sleeping" on logind's PrepareForSleep(true), the
+  # epoch time on PrepareForSleep(false) and on connector/DPMS edges.
+  sleepStampFile = ''"''${XDG_RUNTIME_DIR:-/tmp}/monitor-input.sleep"'';
+  ddcQuietFn = ''
+    SLEEP_STAMP=${sleepStampFile}
+    QUIET=${toString cfg.resumeQuietSeconds}
+    # Succeeds (= hold off DDC) while asleep or within QUIET seconds of a wake.
+    ddc_hold() {
+      s="$(cat "$SLEEP_STAMP" 2>/dev/null || true)"
+      case "$s" in
+        "") return 1 ;;
+        sleeping) return 0 ;;
+      esac
+      [ "$(($(date +%s) - s))" -lt "$QUIET" ]
+    }
+    mark_link_event() { date +%s > "$SLEEP_STAMP" 2>/dev/null || true; }
+  '';
+
   # The DDC write, shared by the CLI and the apply unit (opcode + source address
   # are configurable; --noverify because this panel never reflects the change).
   setvcp = ''${ddc} setvcp ${cfg.vcp.feature} "$1" --i2c-source-addr=${cfg.vcp.sourceAddr} --noverify'';
@@ -286,6 +316,25 @@ let
     ${hubFn}
     ${monitorDirFn}
     ${fingerprintFn}
+    ${ddcQuietFn}
+
+    # Track system sleep from logind so DDC stays off the AUX channel while the
+    # GPU brings the link back up (see ddcQuietFn). A stamp left at "sleeping"
+    # by a previous instance would hold DDC forever, so start from a wake.
+    [ "$(cat "$SLEEP_STAMP" 2>/dev/null || true)" = sleeping ] && mark_link_event
+    (
+      while :; do
+        stdbuf -oL ${pkgs.glib.bin}/bin/gdbus monitor --system \
+          --dest org.freedesktop.login1 --object-path /org/freedesktop/login1 |
+          while IFS= read -r line; do
+            case "$line" in
+              *PrepareForSleep*true*) echo sleeping > "$SLEEP_STAMP" ;;
+              *PrepareForSleep*false*) mark_link_event ;;
+            esac
+          done
+        sleep 5
+      done
+    ) &
 
     # "connected"/"disconnected" and the DPMS state of the target monitor.
     monitor_state() {
@@ -360,6 +409,16 @@ let
       conn="''${mstate%% *}"
       dpms="''${mstate#* }"
 
+      # The GPU (re)trains the link on resume, hotplug and DPMS wake; open the
+      # DDC quiet window for each. The resume case is normally stamped by the
+      # logind listener already — this is the fallback if that signal was missed.
+      if [ "$resumed" -eq 1 ] && ! ddc_hold; then
+        mark_link_event
+      elif [ -n "$prev_conn" ] && { { [ "$conn" = 1 ] && [ "$prev_conn" = 0 ]; } ||
+        { [ "$dpms" = On ] && [ "$prev_dpms" != On ]; }; }; then
+        mark_link_event
+      fi
+
       reason=""
       if [ -z "$prev_desired" ]; then
         # First tick. The state file says what this PC last asked for, and it is
@@ -391,7 +450,7 @@ let
       # on screen — a reading that matches neither side means the settings drifted
       # or that input was never learned, and guessing there would blank the screen
       # for nothing. Skipped while the panel is asleep so it isn't poked awake.
-      if [ "$VERIFY" -eq 1 ] && [ -z "$reason" ] && [ "$conn" = 1 ] && [ "$dpms" = On ] &&
+      if [ "$VERIFY" -eq 1 ] && [ -z "$reason" ] && [ "$conn" = 1 ] && [ "$dpms" = On ] && ! ddc_hold &&
         [ "$strikes" -lt "$MAX_STRIKES" ] && [ "$now" -ge "$next_verify" ]; then
         next_verify=$((now + VERIFY_INTERVAL))
         case "$desired" in
@@ -478,6 +537,7 @@ let
     SETTLE=${toString cfg.verify.settleSeconds}
     ${monitorDirFn}
     ${fingerprintFn}
+    ${ddcQuietFn}
 
     case "''${1:-}" in
       active)   VAL="${cfg.activeInput.value}";   LABEL="${cfg.activeInput.label}" ;;
@@ -500,6 +560,16 @@ let
     # boot or a wake — the switch is then silently lost. Reads are free and do
     # not disturb the picture, so wait until the panel answers one before
     # writing.
+    # Even the readiness probe is DDC, so first let the GPU finish bringing the
+    # display link up (see ddcQuietFn). Bounded, in case a stale "sleeping"
+    # stamp outlived the watcher that would have cleared it.
+    held=0
+    while ddc_hold && [ "$held" -lt "$((QUIET + 60))" ]; do
+      sleep 1
+      held=$((held + 1))
+    done
+    [ "$held" -eq 0 ] || echo "held DDC ''${held}s while the display link came up"
+
     waited=0
     until timeout 10 ${ddc} getvcp ${cfg.vcp.probeFeature} --brief >/dev/null 2>&1; do
       if [ "$waited" -ge "$READY_TIMEOUT" ]; then
@@ -669,6 +739,19 @@ in
       type = lib.types.bool;
       default = true;
       description = "Re-apply after resume from suspend, detected as a wall-clock jump much larger than the poll interval.";
+    };
+
+    resumeQuietSeconds = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 10;
+      description = ''
+        Keep all DDC traffic (reads and writes) off the monitor while the
+        machine is going to sleep and for this many seconds after it resumes,
+        or after the connector reappears or wakes from DPMS. DDC shares the
+        DisplayPort AUX channel with link training, and traffic during training
+        made amdgpu fail the link ("enabling link 0 failed") and leave the
+        screen black for up to a minute.
+      '';
     };
 
     verify = {
