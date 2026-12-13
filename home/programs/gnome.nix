@@ -216,10 +216,15 @@
         overlay-key = "Super_R";
       };
 
+      # The built-in *-static bindings already grab XF86AudioPlay/Next/Prev.
+      # A second, non-static binding for the same keys made mutter refuse
+      # both grabs ("Failed to grab accelerator for keybinding settings:play"),
+      # so the media keys never reached any MPRIS player. Pin the non-static
+      # ones empty so hosts that still carry the old values get them cleared.
       "org/gnome/settings-daemon/plugins/media-keys" = {
-        next = [ "AudioNext" ];
-        play = [ "AudioPlay" ];
-        previous = [ "AudioPrev" ];
+        next = lib.hm.gvariant.mkEmptyArray lib.hm.gvariant.type.string;
+        play = lib.hm.gvariant.mkEmptyArray lib.hm.gvariant.type.string;
+        previous = lib.hm.gvariant.mkEmptyArray lib.hm.gvariant.type.string;
       };
 
       "org/gnome/shell/extensions/dash-to-dock" = {
